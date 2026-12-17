@@ -19,6 +19,7 @@ import { getConfig, type Config } from './config.js'
 interface MutableContentPart {
   type: string
   text?: string
+  input?: unknown
   result?: { type?: string; value?: unknown }
 }
 
@@ -28,6 +29,19 @@ export function commandText(input: unknown): string {
   if (input && typeof input === 'object' && 'command' in input)
     return String((input as { command: unknown }).command ?? '')
   return JSON.stringify(input ?? '')
+}
+
+/** All text a tool result carries, joined. */
+function resultText(result: { content?: unknown; output?: unknown }): string {
+  const content =
+    typeof result.content === 'string'
+      ? result.content
+      : Array.isArray(result.content)
+        ? (result.content as MutableContentPart[])
+            .map(p => (p && p.type === 'text' && typeof p.text === 'string' ? p.text : ''))
+            .join('\n')
+        : ''
+  return content + '\n' + (typeof result.output === 'string' ? result.output : '')
 }
 
 // Detects a reference to an env var / key / token whose *name* contains a
@@ -48,14 +62,14 @@ export function secretVarNames(input: unknown): string[] {
   const out = new Set<string>()
   const patterns: RegExp[] = [
     /\$\{?([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*)\}?/gi,
-    /process\.env(?:\[['"]?([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*)['"]?\]|\.[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*)/gi,
+    /process\.env(?:\[['"]?([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*)['"]?\]|\.([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*))/gi,
     /os\.(?:getenv|environ(?:\.get)?)\(\s*['"]([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*)['"]\s*\)/gi,
     /\bgetenv\s*\(\s*['"]([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*)['"]\s*\)/gi,
   ]
   for (const re of patterns) {
     re.lastIndex = 0
     for (const m of text.matchAll(re)) {
-      const name = (m[1] ?? m[0]).replace(/^\$/, '').replace(/[{}]/g, '')
+      const name = (m[1] ?? m[2] ?? m[0]).replace(/^\$/, '').replace(/[{}]/g, '')
       if (name) out.add(name.toUpperCase())
     }
   }
@@ -69,10 +83,10 @@ export function secretVarNames(input: unknown): string[] {
 }
 
 // Detects a *quoted* identifier whose name contains a secret-ish word, e.g.
-// `grep "API_KEY" src/`. The output of such a command is searched text that
-// may contain real assignments, so we never destroy it wholesale — we only
-// append the guidance note and rely on the value patterns below.
-const SECRET_NAME_RE = /["'][^"']*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[^"']*["']/i
+// `grep "API_KEY" src/`. Restrict to identifier characters only (letters,
+// digits, underscore) so quoted prose like " visión keys:" is not matched.
+const SECRET_NAME_RE =
+  /["'][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Za-z0-9_]*["']/i
 
 export function referencesSecretName(input: unknown): boolean {
   // Extract the command string rather than stringifying the whole input object.
@@ -107,12 +121,26 @@ const READ_COMMANDS = new Set([
   'source',
 ])
 
+// git subcommands that dump file contents or patches.
+const GIT_READ_COMMANDS = new Set(['show', 'cat-file', 'diff'])
+
 function globToRegExp(pattern: string): RegExp {
   const escaped = pattern
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
     .replace(/\*/g, '.*')
     .replace(/\?/g, '.')
   return new RegExp(`^${escaped}$`, 'i')
+}
+
+/** Matches file base names that are secret-bearing; undefined when disabled. */
+function secretPathMatcher(
+  cfg: Pick<Config, 'redactSecretFiles' | 'secretPaths' | 'allowPaths'>
+): ((name: string) => boolean) | undefined {
+  if (!cfg.redactSecretFiles || cfg.secretPaths.length === 0) return undefined
+  const secretRe = cfg.secretPaths.map(globToRegExp)
+  const allowRe = cfg.allowPaths.map(globToRegExp)
+  return name =>
+    name.length > 0 && !allowRe.some(re => re.test(name)) && secretRe.some(re => re.test(name))
 }
 
 /** Base name of a path-ish token, without trailing punctuation. */
@@ -163,11 +191,8 @@ export function secretFileInInput(
   input: unknown,
   cfg: Pick<Config, 'redactSecretFiles' | 'secretPaths' | 'allowPaths'>
 ): string | undefined {
-  if (!cfg.redactSecretFiles || cfg.secretPaths.length === 0) return undefined
-  const secretRe = cfg.secretPaths.map(globToRegExp)
-  const allowRe = cfg.allowPaths.map(globToRegExp)
-  const isSecret = (name: string) =>
-    name.length > 0 && !allowRe.some(re => re.test(name)) && secretRe.some(re => re.test(name))
+  const isSecret = secretPathMatcher(cfg)
+  if (!isSecret) return undefined
 
   // The read tool returns the file itself.
   if (tool === 'read' && input && typeof input === 'object') {
@@ -188,14 +213,70 @@ export function secretFileInInput(
     while (j >= 0 && tokens[j].text.startsWith('-')) j--
     if (j >= 0 && READ_COMMANDS.has(tokens[j].text.toLowerCase())) return name
   }
+
+  // git show HEAD:.env, git cat-file -p HEAD:.env, git diff -- .env
+  const program = tokens.findIndex(t => !t.text.startsWith('-'))
+  if (program >= 0 && baseName(tokens[program].text).toLowerCase() === 'git') {
+    let sub = program + 1
+    while (sub < tokens.length && tokens[sub].text.startsWith('-')) sub++
+    if (sub < tokens.length && GIT_READ_COMMANDS.has(tokens[sub].text.toLowerCase())) {
+      for (const token of tokens.slice(sub + 1)) {
+        if (token.quoted || token.text.startsWith('-')) continue
+        const name = baseName(token.text.slice(token.text.lastIndexOf(':') + 1))
+        if (isSecret(name)) return name
+      }
+    }
+  }
+  return undefined
+}
+
+// `diff --git a/.env b/.env` - a git patch touching a file.
+const DIFF_HEADER_RE = /^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/gm
+
+/** Name of the secret-bearing file a git patch (diff/show output) touches, if any. */
+export function secretFileInOutput(
+  output: string,
+  cfg: Pick<Config, 'redactSecretFiles' | 'secretPaths' | 'allowPaths'>
+): string | undefined {
+  const isSecret = secretPathMatcher(cfg)
+  if (!isSecret) return undefined
+  for (const match of output.matchAll(DIFF_HEADER_RE)) {
+    const name = baseName(match[2] ?? match[1] ?? '')
+    if (isSecret(name)) return name
+  }
   return undefined
 }
 
 export const NOTE =
-  '\n\n[redactor] A credential or secret-named variable was involved. If you need to check or use an env var, key, or token, do not print its content - verify it is not null and use it directly.'
+  ' [redactor] A credential or secret-named variable was involved. If you need to check or use an env var, key, or token, do not print its content - verify it is not null and use it directly.'
+
+// Like NOTE, but names what fired: the pattern labels from `redact` (e.g.
+// `generic_secret:ANDROID_API_KEY`) and any secret-named variables the input
+// referenced. Names are not secrets — only the values ever got replaced.
+export function detailNote(labels: string[], varNames: string[] = []): string {
+  const bits: string[] = []
+  if (labels.length) bits.push(`Redacted: ${labels.join(', ')}`)
+  if (varNames.length) bits.push(`secret-named variable(s) involved: ${varNames.join(', ')}`)
+  if (!bits.length) return NOTE
+  return ` [redactor] ${bits.join('. ')}. Do not print their values - verify they are non-null and use them directly.`
+}
 
 export function appendNote(text: string, note: string = NOTE): string {
   return text.includes('[redactor]') ? text : text + note
+}
+
+/** Redact every string inside a JSON-ish value (tool-call arguments). */
+function redactDeep(value: unknown, allow: string[]): unknown {
+  if (typeof value === 'string') return redact(value, { allow }).output
+  if (Array.isArray(value)) return value.map(item => redactDeep(item, allow))
+  if (value && typeof value === 'object')
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+        key,
+        redactDeep(item, allow),
+      ])
+    )
+  return value
 }
 
 export default Plugin.define({
@@ -226,10 +307,7 @@ export default Plugin.define({
           }
           if (r.count || referencesSecretVar(event.input) || referencesSecretName(event.input)) {
             const names = secretVarNames(event.input)
-            const noteText = names.length
-              ? `\n\n[redactor] Secret-named variable(s) involved: ${names.join(', ')}. Do not print their values - verify they are non-null and use them directly.`
-              : NOTE
-            err.message = appendNote(err.message, noteText)
+            err.message = appendNote(err.message, detailNote(r.labels, names))
           }
         }
         return
@@ -240,6 +318,7 @@ export default Plugin.define({
 
       let changed = false
       const types = new Set<string>()
+      const labels = new Set<string>()
 
       if (typeof result.content === 'string') {
         const r = redact(result.content, { allow })
@@ -247,6 +326,7 @@ export default Plugin.define({
           result.content = r.output
           changed = true
           r.types.forEach(t => types.add(t))
+          r.labels.forEach(l => labels.add(l))
         }
       } else if (Array.isArray(result.content)) {
         const next = result.content.map(part => {
@@ -254,6 +334,7 @@ export default Plugin.define({
             const r = redact(part.text, { allow })
             if (r.count) {
               r.types.forEach(t => types.add(t))
+              r.labels.forEach(l => labels.add(l))
               return { ...part, text: r.output }
             }
           }
@@ -271,13 +352,16 @@ export default Plugin.define({
           result.output = r.output
           changed = true
           r.types.forEach(t => types.add(t))
+          r.labels.forEach(l => labels.add(l))
         }
       }
 
       // A tool call that reads a secret-bearing file hands over the whole file,
       // in whatever encoding it asks for. Replace the output entirely — the
       // value patterns cannot see through base64 or hex.
-      const secretFile = secretFileInInput(event.tool, event.input, cfg)
+      const secretFile =
+        secretFileInInput(event.tool, event.input, cfg) ??
+        secretFileInOutput(resultText(result), cfg)
       if (secretFile) {
         const marker = `[REDACTED:secret_file:${secretFile}]`
         if (typeof result.content === 'string') result.content = marker + NOTE
@@ -297,25 +381,14 @@ export default Plugin.define({
       // its output IS the secret. Redact the whole output so the value cannot leak,
       // but only when the output is short (a printed value) — multi-line output
       // such as `grep` results is preserved and handled by the patterns above.
-      const contentText =
-        typeof result.content === 'string'
-          ? result.content
-          : Array.isArray(result.content)
-            ? (result.content as MutableContentPart[])
-                .map(p => (p && p.type === 'text' && typeof p.text === 'string' ? p.text : ''))
-                .join('\n')
-            : ''
-      const outputText = typeof result.output === 'string' ? result.output : ''
-      const combined = (contentText + '\n' + outputText).trim()
+      const combined = resultText(result).trim()
       const shortOutput = combined.length > 0 && combined.length <= 300
 
       if (inputRefsSecret && shortOutput) {
         const names = secretVarNames(event.input)
         const label = names.length ? `env_var_leak:${names.join(',')}` : 'env_var_leak'
         const marker = `[REDACTED:${label}]`
-        const note = names.length
-          ? `\n\n[redactor] Secret-named variable(s) involved: ${names.join(', ')}. Do not print their values - verify they are non-null and use them directly.`
-          : NOTE
+        const note = detailNote([...labels], names)
         if (typeof result.content === 'string') result.content = marker + note
         else if (Array.isArray(result.content)) {
           result.content = [{ type: 'text', text: marker + note }]
@@ -326,9 +399,7 @@ export default Plugin.define({
         report(event.tool, [...types])
       } else if (changed || triggered) {
         const names = secretVarNames(event.input)
-        const noteText = names.length
-          ? `\n\n[redactor] Secret-named variable(s) involved: ${names.join(', ')}. Do not print their values - verify they are non-null and use them directly.`
-          : NOTE
+        const noteText = detailNote([...labels], names)
         if (typeof result.content === 'string')
           result.content = appendNote(result.content, noteText)
         else if (Array.isArray(result.content)) {
@@ -350,12 +421,34 @@ export default Plugin.define({
       for (const message of event.messages) {
         const parts = message.content as unknown as MutableContentPart[]
         for (const part of parts) {
+          // The model's own text, tool-call arguments and compaction summaries
+          // can carry a secret it already saw. Scrub them too so they are not
+          // re-sent on every turn; user prompts are left alone.
+          if (
+            message.role === 'assistant' &&
+            part.type === 'text' &&
+            typeof part.text === 'string'
+          ) {
+            const r = redact(part.text, { allow })
+            if (r.count) part.text = r.output
+            continue
+          }
+          if (part.type === 'tool-call' && part.input !== undefined) {
+            part.input = redactDeep(part.input, allow)
+            continue
+          }
+          if (part.type === 'compaction' && typeof part.text === 'string') {
+            const r = redact(part.text, { allow })
+            if (r.count) part.text = r.output
+            continue
+          }
           if (part.type !== 'tool-result' || !part.result) continue
           const value = part.result.value
 
           if (typeof value === 'string') {
             const r = redact(value, { allow })
-            if (r.count) part.result = { ...part.result, value: appendNote(r.output) }
+            if (r.count)
+              part.result = { ...part.result, value: appendNote(r.output, detailNote(r.labels)) }
             continue
           }
 
@@ -367,7 +460,7 @@ export default Plugin.define({
                 const r = redact(c.text, { allow })
                 if (r.count) {
                   touched = true
-                  return { ...c, text: appendNote(r.output) }
+                  return { ...c, text: appendNote(r.output, detailNote(r.labels)) }
                 }
               }
               return item

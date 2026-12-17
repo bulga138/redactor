@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
   appendNote,
+  detailNote,
   referencesSecretName,
   referencesSecretVar,
   secretVarNames,
@@ -25,6 +26,11 @@ describe('referencesSecretVar', () => {
     expect(referencesSecretName("grep 'DB_PASSWORD' .")).toBe(true)
     expect(referencesSecretName('search "token"')).toBe(true)
   })
+  test('referencesSecretName ignores prose containing key in quotes', () => {
+    expect(referencesSecretName('\' " visión keys:"\'')).toBe(false)
+    expect(referencesSecretName("echo \"token was missing\"")).toBe(false)
+  })
+
   test('referencesSecretName ignores plain words', () => {
     expect(referencesSecretName('grep hello src/')).toBe(false)
     expect(referencesSecretName('echo done')).toBe(false)
@@ -34,6 +40,8 @@ describe('referencesSecretVar', () => {
     expect(secretVarNames('echo $DB_PASSWORD')).toEqual(['DB_PASSWORD'])
     expect(secretVarNames('os.getenv("API_KEY")')).toEqual(['API_KEY'])
     expect(secretVarNames('grep "API_KEY" src/')).toEqual(['API_KEY'])
+    expect(secretVarNames('print(process.env.OPENCODE_API_KEY)')).toEqual(['OPENCODE_API_KEY'])
+    expect(secretVarNames('process.env["AUTH_TOKEN"]')).toEqual(['AUTH_TOKEN'])
     expect(secretVarNames('echo $HOME')).toEqual([])
   })
 
@@ -60,5 +68,17 @@ describe('appendNote', () => {
     const once = appendNote('hello')
     expect(once).toContain('[redactor]')
     expect(appendNote(once)).toBe(once)
+  })
+})
+
+describe('detailNote', () => {
+  test('lists labels and variable names', () => {
+    const note = detailNote(['generic_secret:MY_PASSWORD'], ['DB_TOKEN'])
+    expect(note).toContain('Redacted: generic_secret:MY_PASSWORD')
+    expect(note).toContain('secret-named variable(s) involved: DB_TOKEN')
+  })
+
+  test('falls back to the generic note', () => {
+    expect(detailNote([], [])).toBe(appendNote('x').slice('x'.length))
   })
 })

@@ -32,9 +32,9 @@ Requires OpenCode 2.x (the V2 plugin API).
 
 1. `ctx.tool.hook("execute.after")` — rewrites the tool result in place: the secret never reaches
    the model, and OpenCode persists the already-redacted result.
-2. `ctx.session.hook("context")` — safety net for results stored before the plugin loaded or
-   produced by tools that bypass the hook. Only tool results are touched; your prompts and the
-   model's own text are left alone.
+2. `ctx.session.hook("context")` — safety net for anything stored before the plugin loaded or
+   produced by tools that bypass the hook. Tool results, the model's own text, tool-call arguments
+   and compaction summaries are scrubbed on the way out; your prompts are left alone.
 
 Tool **inputs** are never rewritten — changing them would make the model believe it ran a
 different command than it actually ran.
@@ -118,10 +118,15 @@ Precedence: env vars > project file > plugin options > global file > defaults. `
 
 ## Limitations
 
-- A secret already in the model's context stays there (start a new session to drop it).
-- Tool inputs are not rewritten (see above).
+- A secret already sent to the model is not un-sent: the context hook scrubs future requests
+  (assistant text, tool-call arguments, compaction summaries, tool results), but the current turn,
+  the stored session and provider-side logs keep it. Start a new session to drop it entirely.
+- Tool inputs are not rewritten before execution (see above); only the copies in outgoing requests
+  are scrubbed.
 - A secret split across two tool calls is not detected — this is not a DLP product.
-- `git show HEAD:.env` and `git diff` output is not covered by the secret-file trigger (a git command is not a file read).
+- `git show`/`git cat-file`/`git diff` are treated as file reads, and output that contains a
+  `diff --git` header for a secret path is replaced as a whole. Commands that print secret-file
+  content without either (e.g. `git grep` inside history, `git archive`) are not covered.
 
 ## Sources
 

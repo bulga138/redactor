@@ -18,6 +18,12 @@ export interface RedactionResult {
   output: string
   count: number
   types: string[]
+  /**
+   * What was redacted, for diagnostics: each entry is the pattern type, or
+   * `type:name` when the matched key name could be kept (the names are not
+   * secrets — e.g. `generic_secret:ANDROID_API_KEY`).
+   */
+  labels: string[]
 }
 
 export interface RedactOptions {
@@ -31,6 +37,8 @@ interface Pattern {
   type: string
   regex: RegExp
   mode: Mode
+  /** Set false when the prefix holds no usable key name (e.g. a fixed `https://`). */
+  labelName?: boolean
 }
 
 const PATTERNS: Pattern[] = [
@@ -81,6 +89,7 @@ const PATTERNS: Pattern[] = [
   {
     type: 'sentry_dsn',
     mode: 'prefix',
+    labelName: false,
     regex: /(https:\/\/)([a-f0-9]{32})(@[a-z0-9.\-]+)/g,
   },
   {
@@ -175,7 +184,7 @@ const PATTERNS: Pattern[] = [
     type: 'named_secret',
     mode: 'prefix',
     regex:
-      /\b([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|api[_-]?token|password|passwd|pwd|credential|apikey|api[_-]?secret|service[_-]?role[_-]?key|dsn|connection[_-]?string)[A-Za-z0-9_.-]*["']?\s*(?:=>|->|[:=])\s*)((?:"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"',;(){}<>]{4,}))(?=\s*(?:$|[,;)\]}]|#|\/\/))/gim,
+      /\b([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|api[_-]?token|password|passwd|pass|pwd|credential|apikey|api[_-]?secret|service[_-]?role[_-]?key|dsn|connection[_-]?string)[A-Za-z0-9_.-]*["']?\s*(?:=>|->|[:=])\s*)((?:"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"',;(){}<>]{4,}))(?=[ \t]*(?:$|[,;)\]}]|#|\/\/))/gim,
   },
 
   // Transport auth
@@ -198,14 +207,14 @@ const PATTERNS: Pattern[] = [
     type: 'generic_secret',
     mode: 'prefix',
     regex:
-      /\b([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|api[_-]?token|secret|password|passwd|pwd|credential|token|apikey|api[_-]?secret|service[_-]?role[_-]?key|dsn|connection[_-]?string)[A-Za-z0-9_.-]*["']?\s*(?:=>|->|[:=])\s*)((?:"[^"\r\n]{12,}"|'[^'\r\n]{12,}'|[^\s"',;(){}<>]{12,}))(?=\s*(?:$|[,;)\]}]|#|\/\/))/gim,
+      /\b([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|api[_-]?token|secret|password|passwd|pass|pwd|credential|token|apikey|api[_-]?secret|service[_-]?role[_-]?key|dsn|connection[_-]?string)[A-Za-z0-9_.-]*["']?\s*(?:=>|->|[:=])\s*)((?:"[^"\r\n]{12,}"|'[^'\r\n]{12,}'|[^\s"',;(){}<>]{12,}))(?=[ \t]*(?:$|[,;)\]}]|#|\/\/))/gim,
   },
   // Uppercase env assignments with a short value: FOO_TOKEN=abc123
   {
     type: 'env_secret',
     mode: 'prefix',
     regex:
-      /^([ \t]*[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|SERVICE_ROLE_KEY|ROLE_KEY|DSN|CONNECTION_STRING)[A-Z0-9_]*[ \t]*(?:=>|->|=)[ \t]*)((?:"[^"\r\n]{6,}"|'[^'\r\n]{6,}'|[^\s"'#(){}<>]{6,}))(?=\s*(?:$|[,;)\]}]|#|\/\/))/gm,
+      /^([ \t]*[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASS|PASSWD|CREDENTIAL|PRIVATE_KEY|SERVICE_ROLE_KEY|ROLE_KEY|DSN|CONNECTION_STRING)[A-Z0-9_]*[ \t]*(?:=>|->|=)[ \t]*)((?:"[^"\r\n]{6,}"|'[^'\r\n]{6,}'|[^\s"'#(){}<>]{6,}))(?=[ \t]*(?:$|[,;)\]}]|#|\/\/))/gm,
   },
 ]
 
@@ -216,6 +225,18 @@ const PLACEHOLDER =
 
 function isPlaceholder(value: string): boolean {
   return PLACEHOLDER.test(value)
+}
+
+// An unquoted value that is code, not a literal secret: a dotted expression
+// (`response.access_token`) or a lowercase/camelCase identifier (`apiKey`,
+// `redactSecretFiles`). Assignment patterns skip these so reading source code
+// does not mangle ordinary token-handling lines. Values with digits, uppercase
+// runs or mixed case stay redactable.
+const CODE_VALUE =
+  /^(?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*$|^(?:[a-z]+|[a-z][a-zA-Z0-9]*[A-Z][a-zA-Z0-9]*)$/
+
+function isCodeValue(value: string): boolean {
+  return !/^["']/.test(value) && CODE_VALUE.test(value)
 }
 
 function isAllowed(value: string, allow: string[]): boolean {
@@ -231,6 +252,7 @@ export function redact(input: string, opts: RedactOptions = {}): RedactionResult
   let out = input
   let count = 0
   const types = new Set<string>()
+  const labels = new Set<string>()
 
   for (const pattern of PATTERNS) {
     pattern.regex.lastIndex = 0
@@ -243,17 +265,28 @@ export function redact(input: string, opts: RedactOptions = {}): RedactionResult
       const prefix = pattern.mode === 'prefix' ? (groups[0] ?? '') : ''
       const tail = pattern.mode === 'prefix' ? (groups[2] ?? '') : ''
 
+      // Assignment patterns must not treat code as a secret literal.
+      if (
+        (pattern.type === 'generic_secret' || pattern.type === 'named_secret') &&
+        isCodeValue(secret)
+      )
+        return match
       if (isAllowed(secret, allow)) return match
       if (isPlaceholder(secret)) return match
 
       types.add(pattern.type)
       count++
+      const name =
+        pattern.mode === 'prefix' && pattern.labelName !== false
+          ? (groups[0] ?? '').match(/([A-Za-z0-9_.-]+)\s*(?:=>|->|[:=])\s*$/)?.[1]
+          : undefined
+      labels.add(name ? `${pattern.type}:${name}` : pattern.type)
       return `${prefix}[REDACTED:${pattern.type}]${tail}`
     })
     pattern.regex.lastIndex = 0
   }
 
-  return { output: out, count, types: [...types] }
+  return { output: out, count, types: [...types], labels: [...labels] }
 }
 
 /** True when the text contains something that looks like a credential. */

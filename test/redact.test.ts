@@ -129,6 +129,22 @@ describe('behaviour', () => {
 // Formats mined from MIT-licensed community pattern sets (regextokens, GitSentry).
 // Each sample is the bare token: no assignment context, so only the provider
 // pattern can fire and the count stays 1.
+describe('labels', () => {
+  test('labels name the parameter that matched', () => {
+    const r = redact('ANDROID_API_KEY="0123456789abcdef"')
+    expect(r.labels).toContain('named_secret:ANDROID_API_KEY')
+    const w = redact(`token = tok_${'a'.repeat(30)}`)
+    expect(w.labels).toContain('generic_secret:token')
+  })
+
+  test('labels fall back to the type when no key name is available', () => {
+    const r = redact('Authorization: Bearer ' + 'a'.repeat(40))
+    expect(r.labels).toEqual(['bearer_token'])
+    const d = redact(`https://${'a'.repeat(32)}@sentry.io`)
+    expect(d.labels).toContain('sentry_dsn')
+  })
+})
+
 describe('mined provider patterns', () => {
   const CASES: Array<[string, string]> = [
     ['digitalocean_pat', 'dop_v1_' + 'a1'.repeat(32)],
