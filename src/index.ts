@@ -44,6 +44,16 @@ function resultText(result: { content?: unknown; output?: unknown }): string {
   return content + '\n' + (typeof result.output === 'string' ? result.output : '')
 }
 
+// The Unicode "Tags" block encodes an invisible copy of ASCII - the ASCII
+// Smuggler channel for hiding instructions in text a human reviews. No
+// legitimate tool output needs it, so it is dropped before the model reads it.
+const INVISIBLE_TAGS = /[\u{E0000}-\u{E007F}]/gu
+
+/** Remove invisible Unicode tag characters (ASCII Smuggler). */
+export function stripInvisible(text: string): string {
+  return text.replace(INVISIBLE_TAGS, '')
+}
+
 // Detects a reference to an env var / key / token whose *name* contains a
 // secret-ish word (KEY, TOKEN, SECRET, PASSWORD, …). Used to guard outputs
 // that echo such a variable even when the value itself has no recognisable
@@ -300,6 +310,7 @@ export default Plugin.define({
       if (event.status === 'error') {
         const err = event.error as { message?: string }
         if (typeof err?.message === 'string') {
+          err.message = stripInvisible(err.message)
           const r = redact(err.message, { allow })
           if (r.count) {
             err.message = r.output
@@ -321,7 +332,9 @@ export default Plugin.define({
       const labels = new Set<string>()
 
       if (typeof result.content === 'string') {
-        const r = redact(result.content, { allow })
+        const stripped = stripInvisible(result.content)
+        result.content = stripped
+        const r = redact(stripped, { allow })
         if (r.count) {
           result.content = r.output
           changed = true
@@ -329,25 +342,30 @@ export default Plugin.define({
           r.labels.forEach(l => labels.add(l))
         }
       } else if (Array.isArray(result.content)) {
+        let touched = false
         const next = result.content.map(part => {
           if (part && part.type === 'text' && typeof part.text === 'string') {
-            const r = redact(part.text, { allow })
+            const stripped = stripInvisible(part.text)
+            const r = redact(stripped, { allow })
             if (r.count) {
               r.types.forEach(t => types.add(t))
               r.labels.forEach(l => labels.add(l))
+            }
+            if (r.count || stripped !== part.text) {
+              touched = true
               return { ...part, text: r.output }
             }
           }
           return part
         })
-        if (types.size) {
-          result.content = next
-          changed = true
-        }
+        if (touched) result.content = next
+        if (types.size) changed = true
       }
 
       if (typeof result.output === 'string') {
-        const r = redact(result.output, { allow })
+        const stripped = stripInvisible(result.output)
+        result.output = stripped
+        const r = redact(stripped, { allow })
         if (r.count) {
           result.output = r.output
           changed = true
