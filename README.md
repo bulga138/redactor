@@ -30,8 +30,9 @@ Requires OpenCode 2.x (the V2 plugin API).
 
 ## How it works
 
-1. `ctx.tool.hook("execute.after")` — rewrites the tool result in place: the secret never reaches
-   the model, and OpenCode persists the already-redacted result.
+1. `ctx.tool.hook("execute.after")` — rewrites the tool result in place: invisible Unicode tag
+   characters (the ASCII Smuggler channel) are stripped, secrets are redacted, and the secret
+   never reaches the model. OpenCode persists the already-redacted result.
 2. `ctx.session.hook("context")` — safety net for anything stored before the plugin loaded or
    produced by tools that bypass the hook. Tool results, the model's own text, tool-call arguments
    and compaction summaries are scrubbed on the way out; your prompts are left alone.
@@ -63,7 +64,7 @@ destroyed — their output is scanned line by line and any assignment value is r
 guidance note is appended.
 
 Reading a secret-bearing file counts as a leak, not just its content. When a command reads a file
-whose name matches `secretPaths` (`.env`, `.env.*`, `*.pem`, `*.key`, `credentials`, `.npmrc`, …)
+whose name matches `secretPaths` (`.env`, `.env.*`, `*.pem`, `*.key`, `credentials`, `auth.json`, `.npmrc`, …)
 the whole tool output is replaced with `[REDACTED:secret_file:.env]` and the note below — so
 `base64 .env` or `cat .env` cannot smuggle the values past the pattern matcher. Names in
 `allowPaths` (`.env.example`, `.env.template`, `example.env`, …) stay readable, and commands that

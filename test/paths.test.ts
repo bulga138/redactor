@@ -15,6 +15,13 @@ describe('secretFileInInput', () => {
     expect(secretFileInInput('read', { filePath: 'C:/proj/server.key' }, DEFAULTS)).toBe(
       'server.key'
     )
+    expect(
+      secretFileInInput(
+        'read',
+        { filePath: 'C:/Users/x/.local/share/opencode/auth.json' },
+        DEFAULTS
+      )
+    ).toBe('auth.json')
   })
 
   test('leaves searches and unrelated commands alone', () => {

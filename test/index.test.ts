@@ -5,6 +5,7 @@ import {
   referencesSecretName,
   referencesSecretVar,
   secretVarNames,
+  stripInvisible,
 } from '../src/index.js'
 
 describe('referencesSecretVar', () => {
@@ -28,7 +29,7 @@ describe('referencesSecretVar', () => {
   })
   test('referencesSecretName ignores prose containing key in quotes', () => {
     expect(referencesSecretName('\' " visión keys:"\'')).toBe(false)
-    expect(referencesSecretName("echo \"token was missing\"")).toBe(false)
+    expect(referencesSecretName('echo "token was missing"')).toBe(false)
   })
 
   test('referencesSecretName ignores plain words', () => {
@@ -68,6 +69,18 @@ describe('appendNote', () => {
     const once = appendNote('hello')
     expect(once).toContain('[redactor]')
     expect(appendNote(once)).toBe(once)
+  })
+})
+
+describe('stripInvisible', () => {
+  test('drops the Unicode Tags block used for ASCII smuggling', () => {
+    // Hidden "AB" smuggled as tag characters between two visible words.
+    expect(stripInvisible('hello\u{E0041}\u{E0042}world')).toBe('helloworld')
+  })
+
+  test('leaves normal text, accents and emoji alone', () => {
+    expect(stripInvisible('héllo 🚀 world')).toBe('héllo 🚀 world')
+    expect(stripInvisible('')).toBe('')
   })
 })
 

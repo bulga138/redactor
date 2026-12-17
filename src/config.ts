@@ -40,6 +40,7 @@ export const DEFAULTS: Config = {
     '.pypirc',
     '.netrc',
     'kubeconfig',
+    'auth.json',
   ],
   allowPaths: [
     '.env.example',
